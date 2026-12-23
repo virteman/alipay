@@ -14,7 +14,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -607,45 +606,6 @@ func (this *Client) DecryptMobile(encryptedData, keyStr string) (mNumber string,
 		}
 	}
 	return
-}
-
-func parseJSONSource(rawData string, nodeName string, nodeIndex int) (content, certSN, sign string) {
-	var dataStartIndex = nodeIndex + len(nodeName) + 2
-	var signIndex = strings.LastIndex(rawData, "\""+kSignNodeName+"\"")
-	var certIndex = strings.LastIndex(rawData, "\""+kCertSNNodeName+"\"")
-	var dataEndIndex int
-
-	if signIndex > 0 && certIndex > 0 {
-		dataEndIndex = int(math.Min(float64(signIndex), float64(certIndex))) - 1
-	} else if certIndex > 0 {
-		dataEndIndex = certIndex - 1
-	} else if signIndex > 0 {
-		dataEndIndex = signIndex - 1
-	} else {
-		dataEndIndex = len(rawData) - 1
-	}
-
-	var indexLen = dataEndIndex - dataStartIndex
-	if indexLen < 0 {
-		return "", "", ""
-	}
-	content = rawData[dataStartIndex:dataEndIndex]
-
-	if certIndex > 0 {
-		var certStartIndex = certIndex + len(kCertSNNodeName) + 4
-		certSN = rawData[certStartIndex:]
-		var certEndIndex = strings.Index(certSN, "\"")
-		certSN = certSN[:certEndIndex]
-	}
-
-	if signIndex > 0 {
-		var signStartIndex = signIndex + len(kSignNodeName) + 4
-		sign = rawData[signStartIndex:]
-		var signEndIndex = strings.LastIndex(sign, "\"")
-		sign = sign[:signEndIndex]
-	}
-
-	return content, certSN, sign
 }
 
 func (c *Client) sign(values url.Values) (signature string, err error) {
