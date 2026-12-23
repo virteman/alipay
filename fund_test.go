@@ -1,9 +1,10 @@
 package alipay_test
 
 import (
+	"context"
 	"testing"
 
-	alipay "github.com/smartwalle/alipay/v3"
+	"github.com/smartwalle/alipay/v3"
 )
 
 func TestClient_FundTransToAccountTransfer(t *testing.T) {
@@ -13,14 +14,15 @@ func TestClient_FundTransToAccountTransfer(t *testing.T) {
 	p.PayeeType = "ALIPAY_LOGONID"
 	p.PayeeAccount = "xwmkjn7612@sandbox.com"
 	p.Amount = "100"
-	rsp, err := client.FundTransToAccountTransfer(p)
+	rsp, err := client.FundTransToAccountTransfer(context.Background(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rsp.Content.Code != alipay.CodeSuccess {
-		t.Fatal(rsp.Content.Msg, rsp.Content.SubMsg)
+
+	if rsp.IsFailure() {
+		t.Fatal(rsp.Msg, rsp.SubMsg)
 	}
-	t.Log(rsp.Content.Msg)
+	t.Logf("%v", rsp)
 }
 
 func TestClient_FundAuthOrderVoucherCreate(t *testing.T) {
@@ -30,14 +32,15 @@ func TestClient_FundAuthOrderVoucherCreate(t *testing.T) {
 	p.OutRequestNo = "222"
 	p.OrderTitle = "eee"
 	p.Amount = "1001"
-	rsp, err := client.FundAuthOrderVoucherCreate(p)
+	rsp, err := client.FundAuthOrderVoucherCreate(context.Background(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rsp.Content.Code != alipay.CodeSuccess {
-		t.Fatal(rsp.Content.Msg, rsp.Content.SubMsg)
+
+	if rsp.IsFailure() {
+		t.Fatal(rsp.Msg, rsp.SubMsg)
 	}
-	t.Log(rsp.Content.Msg)
+	t.Logf("%v", rsp)
 }
 
 func TestClient_FundAuthOrderAppFreeze(t *testing.T) {
@@ -71,11 +74,15 @@ func TestClient_FundTransUniTransfer(t *testing.T) {
 		},
 		Remark: "remark",
 	}
-	rsp, err := client.FundTransUniTransfer(param)
+	rsp, err := client.FundTransUniTransfer(context.Background(), param)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Log(rsp)
+
+	if rsp.IsFailure() {
+		t.Fatal(rsp.Msg, rsp.SubMsg)
+	}
+	t.Logf("%v", rsp)
 }
 
 func TestClient_FundTransCommonQuery(t *testing.T) {
@@ -85,11 +92,15 @@ func TestClient_FundTransCommonQuery(t *testing.T) {
 		BizScene:    "DIRECT_TRANSFER",
 		OutBizNo:    "1111",
 	}
-	rsp, err := client.FundTransCommonQuery(param)
+	rsp, err := client.FundTransCommonQuery(context.Background(), param)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Log(rsp)
+
+	if rsp.IsFailure() {
+		t.Fatal(rsp.Msg, rsp.SubMsg)
+	}
+	t.Logf("%v", rsp)
 }
 
 func TestClient_FundAccountQuery(t *testing.T) {
@@ -97,9 +108,13 @@ func TestClient_FundAccountQuery(t *testing.T) {
 	var param = alipay.FundAccountQuery{
 		AliPayUserId: "2088102169227503",
 	}
-	rsp, err := client.FundAccountQuery(param)
+	rsp, err := client.FundAccountQuery(context.Background(), param)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Log(rsp)
+
+	if rsp.IsFailure() {
+		t.Fatal(rsp.Msg, rsp.SubMsg)
+	}
+	t.Logf("%v", rsp)
 }

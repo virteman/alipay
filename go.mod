@@ -1,5 +1,9 @@
 module github.com/smartwalle/alipay/v3
 
-require github.com/smartwalle/crypto4go v1.0.2
+go 1.18
 
-go 1.12
+require (
+	github.com/smartwalle/ncrypto v1.0.4
+	github.com/smartwalle/ngx v1.1.2
+	github.com/smartwalle/nsign v1.0.9
+)

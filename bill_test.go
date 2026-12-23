@@ -1,8 +1,10 @@
 package alipay_test
 
 import (
-	"github.com/smartwalle/alipay/v3"
+	"context"
 	"testing"
+
+	"github.com/smartwalle/alipay/v3"
 )
 
 func TestClient_BillDownloadURLQuery(t *testing.T) {
@@ -10,25 +12,41 @@ func TestClient_BillDownloadURLQuery(t *testing.T) {
 	var p = alipay.BillDownloadURLQuery{}
 	p.BillType = "trade"
 	p.BillDate = "2019-01-01"
-	rsp, err := client.BillDownloadURLQuery(p)
+	rsp, err := client.BillDownloadURLQuery(context.Background(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rsp.Content.Code != alipay.CodeSuccess {
-		t.Fatal(rsp.Content.Msg, rsp.Content.SubMsg)
+
+	if rsp.IsFailure() {
+		t.Fatal(rsp.Msg, rsp.SubMsg)
 	}
-	t.Log(rsp.Content.BillDownloadUrl)
+	t.Logf("%v", rsp)
 }
 
 func TestClient_BillBalanceQuery(t *testing.T) {
 	t.Log("========== BillBalanceQuery ==========")
 	var p = alipay.BillBalanceQuery{}
-	rsp, err := client.BillBalanceQuery(p)
+	rsp, err := client.BillBalanceQuery(context.Background(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rsp.Content.Code != alipay.CodeSuccess {
-		t.Fatal(rsp.Content.Msg, rsp.Content.SubMsg)
+
+	if rsp.IsFailure() {
+		t.Fatal(rsp.Msg, rsp.SubMsg)
 	}
-	t.Log(rsp.Content.TotalAmount, rsp.Content.FreezeAmount, rsp.Content.AvailableAmount)
+	t.Logf("%v", rsp)
+}
+
+func TestClient_BillAccountLogQuery(t *testing.T) {
+	t.Log("========== BillAccountLogQuery ==========")
+	var p = alipay.BillAccountLogQuery{}
+	rsp, err := client.BillAccountLogQuery(context.Background(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if rsp.IsFailure() {
+		t.Fatal(rsp.Msg, rsp.SubMsg)
+	}
+	t.Logf("%v", rsp)
 }

@@ -2,6 +2,7 @@ package alipay
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/aes"
 	"crypto/cipher"
@@ -13,42 +14,69 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"io/ioutil"
 	"math"
 	"net/http"
 	"net/url"
-	"sort"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/smartwalle/crypto4go"
+	"github.com/smartwalle/ncrypto"
+	"github.com/smartwalle/ngx"
+	"github.com/smartwalle/nsign"
 )
 
 var (
-	ErrSignNotFound         = errors.New("alipay: sign content not found")
-	ErrAliPublicKeyNotFound = errors.New("alipay: alipay public key not found")
+	ErrBadResponse          = errors.New("bad response")
+	ErrSignNotFound         = errors.New("sign content not found")
+	ErrAliPublicKeyNotFound = errors.New("alipay public key not found")
 )
 
 const (
-	kAliPayPublicKeySN = "alipay-public-key"
-	kAppAuthToken      = "app_auth_token"
+	kAliPayPublicKey = "alipay-public-key"
+	kEmptyBizContent = "{}"
 )
 
 type Client struct {
-	mu                 sync.Mutex
-	isProduction       bool
-	appId              string
-	apiDomain          string
-	notifyVerifyDomain string
-	Client             *http.Client
-	location           *time.Location
+	mu         sync.Mutex
+	production bool
 
-	appPrivateKey    *rsa.PrivateKey // 应用私钥
-	appCertSN        string
-	rootCertSN       string
-	aliPublicCertSN  string
-	aliPublicKeyList map[string]*rsa.PublicKey
+	host             string
+	notifyVerifyHost string
+
+	Client              *http.Client
+	location            *time.Location
+	receivedDataHandler ReceivedDataHandler
+
+	// 内容加密
+	needEncrypt    bool
+	encryptIV      []byte
+	encryptType    string
+	encryptKey     []byte
+	encryptPadding ncrypto.Padding
+
+	// 应用相关信息
+	appId         string
+	appCertSN     string
+	aliRootCertSN string
+	aliCertSN     string
+
+	// 签名和验签
+	signer    Signer
+	verifiers map[string]Verifier
+}
+
+type Signer interface {
+	SignValues(values url.Values, opts ...nsign.SignOption) ([]byte, error)
+
+	SignBytes(data []byte, opts ...nsign.SignOption) ([]byte, error)
+}
+
+type Verifier interface {
+	VerifyValues(values url.Values, signature []byte, opts ...nsign.SignOption) error
+
+	VerifyBytes(data []byte, signature []byte, opts ...nsign.SignOption) error
 }
 
 type OptionFunc func(c *Client)
@@ -61,356 +89,490 @@ func WithTimeLocation(location *time.Location) OptionFunc {
 
 func WithHTTPClient(client *http.Client) OptionFunc {
 	return func(c *Client) {
-		c.Client = client
+		if client != nil {
+			c.Client = client
+		}
 	}
+}
+
+// WithVerifier 创建一个自定义的验签器
+// 适用于支付宝公钥由第三方托管，无法直接获取的场景
+func WithVerifier(aliCertSN string, verifier Verifier) OptionFunc {
+	return func(c *Client) {
+		if aliCertSN != "" && verifier != nil {
+			c.aliCertSN = aliCertSN
+			c.verifiers[aliCertSN] = verifier
+		}
+	}
+}
+
+func WithSandboxGateway(gateway string) OptionFunc {
+	return func(c *Client) {
+		if gateway == "" {
+			gateway = kNewSandboxGateway
+		}
+		if !c.production {
+			c.host = gateway
+		}
+	}
+}
+
+func WithProductionGateway(gateway string) OptionFunc {
+	return func(c *Client) {
+		if gateway == "" {
+			gateway = kProductionGateway
+		}
+		if c.production {
+			c.host = gateway
+		}
+	}
+}
+
+func WithNewSandboxGateway() OptionFunc {
+	return WithSandboxGateway(kNewSandboxGateway)
+}
+
+func WithPastSandboxGateway() OptionFunc {
+	return WithSandboxGateway(kPastSandboxGateway)
 }
 
 // New 初始化支付宝客户端
 //
-// appId - 支付宝应用 id
-//
-// privateKey - 应用私钥，开发者自己生成
-//
-// isProduction - 是否为生产环境，传 false 的时候为沙箱环境，用于开发测试，正式上线的时候需要改为 true
-func New(appId, privateKey string, isProduction bool, opts ...OptionFunc) (client *Client, err error) {
-	priKey, err := crypto4go.ParsePKCS1PrivateKey(crypto4go.FormatPKCS1PrivateKey(privateKey))
+//	appId - 支付宝应用 id
+//	privateKey - 应用私钥，开发者自己生成
+//	production - 是否为生产环境，传 false 的时候为沙箱环境，用于开发测试，正式上线的时候需要改为 true
+func New(appId, privateKey string, production bool, opts ...OptionFunc) (client *Client, err error) {
+	// 解析应用私钥
+	priKey, err := ncrypto.DecodePrivateKey([]byte(privateKey)).PKCS1().RSAPrivateKey()
 	if err != nil {
-		priKey, err = crypto4go.ParsePKCS8PrivateKey(crypto4go.FormatPKCS8PrivateKey(privateKey))
+		priKey, err = ncrypto.DecodePrivateKey([]byte(privateKey)).PKCS8().RSAPrivateKey()
 		if err != nil {
 			return nil, err
 		}
 	}
+	var signer = nsign.New(nsign.WithMethod(nsign.NewRSAMethod(crypto.SHA256, priKey, nil)), nsign.WithEncoder(Encoder{}))
+	return NewWithSigner(appId, signer, production, opts...)
+}
+
+// NewWithSigner 创建一个使用自定义签名的支付宝客户端
+//
+//	适用于私钥由第三方托管，无法直接获取的场景
+//
+//	  - appId: 支付宝分配的应用ID
+//	  - signer: 自定义签名器，不能为空
+//	  - production: 是否为生产环境，传 false 的时候为沙箱环境，用于开发测试，正式上线的时候需要改为 true
+//	  - opts: 可选配置函数
+func NewWithSigner(appId string, signer nsign.Signer, production bool, opts ...OptionFunc) (client *Client, err error) {
+	if signer == nil {
+		return nil, errors.New("signer cannot be nil")
+	}
+
 	client = &Client{}
-	client.isProduction = isProduction
+	client.production = production
 	client.appId = appId
 
-	if client.isProduction {
-		client.apiDomain = kProductionURL
-		client.notifyVerifyDomain = kProductionMAPIURL
+	if client.production {
+		client.host = kProductionGateway
+		client.notifyVerifyHost = kProductionMAPIGateway
 	} else {
-		client.apiDomain = kSandboxURL
-		client.notifyVerifyDomain = kSandboxURL
+		client.host = kNewSandboxGateway
+		client.notifyVerifyHost = kNewSandboxGateway
 	}
 	client.Client = http.DefaultClient
 	client.location = time.Local
 
-	client.appPrivateKey = priKey
-	client.aliPublicKeyList = make(map[string]*rsa.PublicKey)
+	client.signer = signer
+	client.verifiers = make(map[string]Verifier)
 
 	for _, opt := range opts {
-		opt(client)
+		if opt != nil {
+			opt(client)
+		}
 	}
 
 	return client, nil
 }
 
-func (this *Client) IsProduction() bool {
-	return this.isProduction
+func (c *Client) Production() bool {
+	return c.production
 }
 
-// LoadAliPayPublicKey 加载支付宝公钥
-func (this *Client) LoadAliPayPublicKey(aliPublicKey string) error {
-	var pub *rsa.PublicKey
-	var err error
-	if len(aliPublicKey) < 0 {
-		return ErrAliPublicKeyNotFound
+// SetEncryptKey 接口内容加密密钥 https://opendocs.alipay.com/common/02mse3
+func (c *Client) SetEncryptKey(key string) error {
+	if key == "" {
+		c.needEncrypt = false
+		return nil
 	}
-	pub, err = crypto4go.ParsePublicKey(crypto4go.FormatPublicKey(aliPublicKey))
+
+	var data, err = base64.StdEncoding.DecodeString(key)
 	if err != nil {
 		return err
 	}
-	this.mu.Lock()
-	this.aliPublicCertSN = kAliPayPublicKeySN
-	this.aliPublicKeyList[this.aliPublicCertSN] = pub
-	this.mu.Unlock()
+	c.needEncrypt = true
+	c.encryptIV = []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	c.encryptType = "AES"
+	c.encryptKey = data
+	c.encryptPadding = ncrypto.PKCS7Padding{}
+	return nil
+}
+
+func (c *Client) loadVerifier(sn string, pub *rsa.PublicKey) Verifier {
+	c.aliCertSN = sn
+	var verifier = nsign.New(nsign.WithMethod(nsign.NewRSAMethod(crypto.SHA256, nil, pub)), nsign.WithEncoder(Encoder{}))
+	c.verifiers[c.aliCertSN] = verifier
+	return verifier
+}
+
+// LoadAliPayPublicKey 加载支付宝公钥
+func (c *Client) LoadAliPayPublicKey(s string) error {
+	if len(s) < 0 {
+		return ErrAliPublicKeyNotFound
+	}
+
+	var pub, err = ncrypto.DecodePublicKey([]byte(s)).PKIX().RSAPublicKey()
+	if err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.loadVerifier(kAliPayPublicKey, pub)
 	return nil
 }
 
 // LoadAppPublicCert 加载应用公钥证书
-func (this *Client) LoadAppPublicCert(s string) error {
-	cert, err := crypto4go.ParseCertificate([]byte(s))
-	if err != nil {
-		return err
-	}
-	this.appCertSN = getCertSN(cert)
-	return nil
+//
+// Deprecated: use LoadAppCertPublicKey instead.
+func (c *Client) LoadAppPublicCert(s string) error {
+	return c.LoadAppCertPublicKey(s)
 }
 
 // LoadAppPublicCertFromFile 加载应用公钥证书
-func (this *Client) LoadAppPublicCertFromFile(filename string) error {
-	b, err := ioutil.ReadFile(filename)
-	if err != nil {
-		return err
-	}
-
-	return this.LoadAppPublicCert(string(b))
+//
+// Deprecated: use LoadAppCertPublicKeyFromFile instead.
+func (c *Client) LoadAppPublicCertFromFile(filename string) error {
+	return c.LoadAppCertPublicKeyFromFile(filename)
 }
 
-// LoadAliPayPublicCert 加载支付宝公钥证书
-func (this *Client) LoadAliPayPublicCert(s string) error {
-	cert, err := crypto4go.ParseCertificate([]byte(s))
+func (c *Client) loadAppCertPublicKey(b []byte) error {
+	var cert, err = ncrypto.DecodeCertificate(b)
 	if err != nil {
 		return err
 	}
-
-	key, ok := cert.PublicKey.(*rsa.PublicKey)
-	if ok == false {
-		return nil
-	}
-
-	this.mu.Lock()
-	this.aliPublicCertSN = getCertSN(cert)
-	this.aliPublicKeyList[this.aliPublicCertSN] = key
-	this.mu.Unlock()
-
+	c.appCertSN = getCertSN(cert)
 	return nil
 }
 
-// LoadAliPayPublicCertFromFile 加载支付宝公钥证书
-func (this *Client) LoadAliPayPublicCertFromFile(filename string) error {
-	b, err := ioutil.ReadFile(filename)
+// LoadAppCertPublicKey 加载应用公钥证书
+func (c *Client) LoadAppCertPublicKey(s string) error {
+	return c.loadAppCertPublicKey([]byte(s))
+}
+
+// LoadAppCertPublicKeyFromFile 从文件加载应用公钥证书
+func (c *Client) LoadAppCertPublicKeyFromFile(filename string) error {
+	var certBytes, err = os.ReadFile(filename)
 	if err != nil {
 		return err
 	}
+	return c.loadAppCertPublicKey(certBytes)
+}
 
-	return this.LoadAliPayPublicCert(string(b))
+// LoadAliPayPublicCert 加载支付宝公钥证书
+//
+// Deprecated: use LoadAlipayCertPublicKey instead.
+func (c *Client) LoadAliPayPublicCert(s string) error {
+	return c.LoadAlipayCertPublicKey(s)
+}
+
+// LoadAliPayPublicCertFromFile 加载支付宝公钥证书
+//
+// Deprecated: use LoadAlipayCertPublicKeyFromFile instead.
+func (c *Client) LoadAliPayPublicCertFromFile(filename string) error {
+	return c.LoadAlipayCertPublicKeyFromFile(filename)
+}
+
+// loadAlipayCertPublicKey 加载支付宝公钥证书
+func (c *Client) loadAlipayCertPublicKey(b []byte) error {
+	var cert, err = ncrypto.DecodeCertificate(b)
+	if err != nil {
+		return err
+	}
+	var pub, ok = cert.PublicKey.(*rsa.PublicKey)
+	if ok == false {
+		return nil
+	}
+	c.loadVerifier(getCertSN(cert), pub)
+	return nil
+}
+
+// LoadAlipayCertPublicKey 支付宝公钥证书
+func (c *Client) LoadAlipayCertPublicKey(s string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.loadAlipayCertPublicKey([]byte(s))
+}
+
+// LoadAlipayCertPublicKeyFromFile 从文件加载支付宝公钥证书
+func (c *Client) LoadAlipayCertPublicKeyFromFile(filename string) error {
+	var certBytes, err = os.ReadFile(filename)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.loadAlipayCertPublicKey(certBytes)
 }
 
 // LoadAliPayRootCert 加载支付宝根证书
-func (this *Client) LoadAliPayRootCert(s string) error {
+func (c *Client) LoadAliPayRootCert(s string) error {
 	var certStrList = strings.Split(s, kCertificateEnd)
-
 	var certSNList = make([]string, 0, len(certStrList))
-
 	for _, certStr := range certStrList {
-		certStr = certStr + kCertificateEnd
-
-		var cert, _ = crypto4go.ParseCertificate([]byte(certStr))
+		certStr = strings.Replace(certStr, kCertificateBegin, "", 1)
+		var cert, _ = ncrypto.DecodeCertificate([]byte(certStr))
 		if cert != nil && (cert.SignatureAlgorithm == x509.SHA256WithRSA || cert.SignatureAlgorithm == x509.SHA1WithRSA) {
 			certSNList = append(certSNList, getCertSN(cert))
 		}
 	}
-
-	this.rootCertSN = strings.Join(certSNList, "_")
+	c.aliRootCertSN = strings.Join(certSNList, "_")
 	return nil
 }
 
 // LoadAliPayRootCertFromFile 加载支付宝根证书
-func (this *Client) LoadAliPayRootCertFromFile(filename string) error {
-	b, err := ioutil.ReadFile(filename)
-
+func (c *Client) LoadAliPayRootCertFromFile(filename string) error {
+	var certBytes, err = os.ReadFile(filename)
 	if err != nil {
 		return err
 	}
-
-	return this.LoadAliPayRootCert(string(b))
+	return c.LoadAliPayRootCert(string(certBytes))
 }
 
-func (this *Client) URLValues(param Param) (value url.Values, err error) {
-	var p = url.Values{}
-	p.Add("app_id", this.appId)
-	p.Add("method", param.APIName())
-	p.Add("format", kFormat)
-	p.Add("charset", kCharset)
-	p.Add("sign_type", kSignTypeRSA2)
-	p.Add("timestamp", time.Now().In(this.location).Format(kTimeFormat))
-	p.Add("version", kVersion)
-	if this.appCertSN != "" {
-		p.Add("app_cert_sn", this.appCertSN)
+func (c *Client) URLValues(param Param) (url.Values, error) {
+	var values = url.Values{}
+	values.Add(kFieldAppId, c.appId)
+	values.Add(kFieldMethod, param.APIName())
+	values.Add(kFieldFormat, kFormat)
+	values.Add(kFieldCharset, kCharset)
+	values.Add(kFieldSignType, kSignTypeRSA2)
+	values.Add(kFieldTimestamp, time.Now().In(c.location).Format(kTimeFormat))
+	values.Add(kFieldVersion, kVersion)
+	if c.appCertSN != "" {
+		values.Add(kFieldAppCertSN, c.appCertSN)
 	}
-	if this.rootCertSN != "" {
-		p.Add("alipay_root_cert_sn", this.rootCertSN)
+	if c.aliRootCertSN != "" {
+		values.Add(kFieldAliPayRootCertSN, c.aliRootCertSN)
 	}
 
-	bytes, err := json.Marshal(param)
+	bizBytes, err := json.Marshal(param)
 	if err != nil {
 		return nil, err
 	}
-	p.Add("biz_content", string(bytes))
 
-	var ps = param.Params()
-	if ps != nil {
-		for key, value := range ps {
-			if key == kAppAuthToken && value == "" {
-				continue
-			}
-			p.Add(key, value)
-		}
-	}
-
-	sign, err := signWithPKCS1v15(p, this.appPrivateKey, crypto.SHA256)
-	if err != nil {
-		return nil, err
-	}
-	p.Add("sign", sign)
-	return p, nil
-}
-
-func (this *Client) doRequest(method string, param Param, result interface{}) (err error) {
-	var buf io.Reader
-	if param != nil {
-		p, err := this.URLValues(param)
-		if err != nil {
-			return err
-		}
-		buf = strings.NewReader(p.Encode())
-	}
-
-	req, err := http.NewRequest(method, this.apiDomain, buf)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", kContentType)
-
-	resp, err := this.Client.Do(req)
-	if resp != nil {
-		defer resp.Body.Close()
-	}
-	if err != nil {
-		return err
-	}
-
-	data, err := ioutil.ReadAll(resp.Body)
-	if err != nil {
-		return err
-	}
-
-	var dataStr = string(data)
-
-	var rootNodeName = strings.Replace(param.APIName(), ".", "_", -1) + kResponseSuffix
-
-	var rootIndex = strings.LastIndex(dataStr, rootNodeName)
-	var errorIndex = strings.LastIndex(dataStr, kErrorResponse)
-
-	var content string
-	var certSN string
-	var sign string
-
-	if rootIndex > 0 {
-		content, certSN, sign = parseJSONSource(dataStr, rootNodeName, rootIndex)
-		if sign == "" {
-			var errRsp *ErrorRsp
-			if err = json.Unmarshal([]byte(content), &errRsp); err != nil {
-				return err
-			}
-
-			// alipay.open.app.alipaycert.download(应用支付宝公钥证书下载) 没有返回 sign 字段，所以再判断一次 code
-			if errRsp.Code != CodeSuccess {
-				if errRsp != nil {
-					return errRsp
-				}
-				return ErrSignNotFound
-			}
-		}
-	} else if errorIndex > 0 {
-		content, certSN, sign = parseJSONSource(dataStr, kErrorResponse, errorIndex)
-		if sign == "" {
-			var errRsp *ErrorRsp
-			if err = json.Unmarshal([]byte(content), &errRsp); err != nil {
-				return err
-			}
-			return errRsp
-		}
-	} else {
-		return ErrSignNotFound
-	}
-
-	if sign != "" {
-		publicKey, err := this.getAliPayPublicKey(certSN)
-		if err != nil {
-			return err
-		}
-
-		if ok, err := verifyData([]byte(content), sign, publicKey); ok == false {
-			return err
-		}
-	}
-
-	err = json.Unmarshal(data, result)
-	if err != nil {
-		return err
-	}
-
-	return err
-}
-
-func (this *Client) DoRequest(method string, param Param, result interface{}) (err error) {
-	return this.doRequest(method, param, result)
-}
-
-func (this *Client) VerifySign(data url.Values) (ok bool, err error) {
-	var certSN = data.Get(kCertSNNodeName)
-	publicKey, err := this.getAliPayPublicKey(certSN)
-	if err != nil {
-		return false, err
-	}
-
-	return verifySign(data, publicKey)
-}
-
-func (this *Client) getAliPayPublicKey(certSN string) (key *rsa.PublicKey, err error) {
-	this.mu.Lock()
-	defer this.mu.Unlock()
-
-	if certSN == "" {
-		certSN = this.aliPublicCertSN
-	}
-
-	key = this.aliPublicKeyList[certSN]
-
-	if key == nil {
-		if this.isProduction {
-			cert, err := this.downloadAliPayCert(certSN)
+	var bizContent = string(bizBytes)
+	if bizContent != kEmptyBizContent {
+		if c.needEncrypt && param.NeedEncrypt() {
+			bizBytes, err = ncrypto.AESCBCEncrypt(bizBytes, c.encryptKey, c.encryptIV, c.encryptPadding)
 			if err != nil {
 				return nil, err
 			}
-
-			var ok bool
-			key, ok = cert.PublicKey.(*rsa.PublicKey)
-			if ok == false {
-				return nil, ErrAliPublicKeyNotFound
-			}
-		} else {
-			return nil, ErrAliPublicKeyNotFound
+			bizContent = base64.StdEncoding.EncodeToString(bizBytes)
+			values.Add(kFieldEncryptType, c.encryptType)
 		}
+		values.Add(kFieldBizContent, bizContent)
 	}
-	return key, nil
+
+	var params = param.Params()
+	for key, value := range params {
+		if value == "" {
+			continue
+		}
+		values.Add(key, value)
+	}
+
+	signature, err := c.sign(values)
+	if err != nil {
+		return nil, err
+	}
+
+	values.Add(kFieldSign, signature)
+	return values, nil
 }
 
-func (this *Client) CertDownload(param CertDownload) (result *CertDownloadRsp, err error) {
-	err = this.doRequest("POST", param, &result)
+func (c *Client) doRequest(ctx context.Context, method string, param Param, dest interface{}) error {
+	var req = ngx.NewRequest(method, c.host, ngx.WithClient(c.Client))
+	req.ContentType = kContentType
+	if param != nil {
+		values, err := c.URLValues(param)
+		if err != nil {
+			return err
+		}
+		req.Form = values
+		req.File = param.FileParams()
+	}
+
+	resp, err := req.Do(ctx)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	bodyBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+
+	var apiName = param.APIName()
+	var bizFieldName = strings.Replace(apiName, ".", "_", -1) + kResponseSuffix
+
+	return c.decode(ctx, bodyBytes, bizFieldName, param.NeedVerify(), dest)
+}
+
+func (c *Client) decode(ctx context.Context, data []byte, bizFieldName string, needVerifySign bool, dest interface{}) (err error) {
+	var raw = make(map[string]json.RawMessage)
+	if err = json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+
+	var signBytes = raw[kFieldSign]
+	var certBytes = raw[kFieldAliPayCertSN]
+	var bizBytes = raw[bizFieldName]
+	var errBytes = raw[kErrorResponse]
+
+	if len(certBytes) > 1 {
+		certBytes = certBytes[1 : len(certBytes)-1]
+	}
+	if len(signBytes) > 1 {
+		signBytes = signBytes[1 : len(signBytes)-1]
+	}
+
+	if len(bizBytes) == 0 {
+		if len(errBytes) > 0 {
+			var rErr *Error
+			if err = json.Unmarshal(errBytes, &rErr); err != nil {
+				return err
+			}
+			return rErr
+		}
+		return ErrBadResponse
+	}
+
+	// 数据解密
+	var plaintext []byte
+	if plaintext, err = c.decrypt(bizBytes); err != nil {
+		return err
+	}
+
+	// 验证签名
+	if needVerifySign {
+		if c.receivedDataHandler != nil {
+			c.receivedDataHandler(ctx, bizFieldName, plaintext)
+		}
+
+		if len(signBytes) == 0 {
+			// 没有签名数据，返回的内容一般为错误信息
+			var rErr *Error
+			if err = json.Unmarshal(plaintext, &rErr); err != nil {
+				return err
+			}
+			return rErr
+		}
+
+		// 验证签名
+		if err = c.verify(ctx, string(certBytes), bizBytes, signBytes); err != nil {
+			return err
+		}
+	}
+
+	if err = json.Unmarshal(plaintext, dest); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (c *Client) decrypt(data []byte) ([]byte, error) {
+	var plaintext = data
+	if len(data) > 1 && data[0] == '"' {
+		var ciphertext, err = base64decode(data[1 : len(data)-1])
+		if err != nil {
+			return nil, err
+		}
+		plaintext, err = ncrypto.AESCBCDecrypt(ciphertext, c.encryptKey, c.encryptIV, c.encryptPadding)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return plaintext, nil
+}
+
+func (c *Client) VerifySign(ctx context.Context, values url.Values) (err error) {
+	var verifier Verifier
+	if verifier, err = c.getVerifier(ctx, values.Get(kFieldAliPayCertSN)); err != nil {
+		return err
+	}
+
+	var signBytes []byte
+	if signBytes, err = base64.StdEncoding.DecodeString(values.Get(kFieldSign)); err != nil {
+		return err
+	}
+
+	return verifier.VerifyValues(values, signBytes, nsign.WithIgnore(kFieldSign, kFieldSignType, kFieldAliPayCertSN))
+}
+
+func (c *Client) getVerifier(ctx context.Context, certSN string) (verifier Verifier, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if certSN == "" {
+		certSN = c.aliCertSN
+	}
+
+	verifier = c.verifiers[certSN]
+
+	if verifier == nil {
+		if !c.production {
+			return nil, ErrAliPublicKeyNotFound
+		}
+
+		cert, err := c.downloadAliPayCert(ctx, certSN)
+		if err != nil {
+			return nil, err
+		}
+
+		pub, ok := cert.PublicKey.(*rsa.PublicKey)
+		if !ok {
+			return nil, ErrAliPublicKeyNotFound
+		}
+		verifier = c.loadVerifier(getCertSN(cert), pub)
+	}
+	return verifier, nil
+}
+
+func (c *Client) CertDownload(ctx context.Context, param CertDownload) (result *CertDownloadRsp, err error) {
+	err = c.doRequest(ctx, http.MethodPost, param, &result)
 	return result, err
 }
 
-func (this *Client) downloadAliPayCert(certSN string) (cert *x509.Certificate, err error) {
-	var cp = CertDownload{}
-	cp.AliPayCertSN = certSN
-	rsp, err := this.CertDownload(cp)
+func (c *Client) downloadAliPayCert(ctx context.Context, certSN string) (cert *x509.Certificate, err error) {
+	var param = CertDownload{}
+	param.AliPayCertSN = certSN
+	resp, err := c.CertDownload(ctx, param)
 	if err != nil {
 		return nil, err
 	}
-	certBytes, err := base64.StdEncoding.DecodeString(rsp.Content.AliPayCertContent)
-	if err != nil {
-		return nil, err
-	}
-
-	cert, err = crypto4go.ParseCertificate(certBytes)
+	certBytes, err := base64.StdEncoding.DecodeString(resp.AliPayCertContent)
 	if err != nil {
 		return nil, err
 	}
 
-	key, ok := cert.PublicKey.(*rsa.PublicKey)
-	if ok == false {
-		return nil, nil
+	cert, err = ncrypto.DecodeCertificate(certBytes)
+	if err != nil {
+		return nil, err
 	}
-
-	this.aliPublicCertSN = getCertSN(cert)
-	this.aliPublicKeyList[this.aliPublicCertSN] = key
 
 	return cert, nil
 }
 
-//解密手机号
+// 解密手机号
 func (this *Client) DecryptMobile(encryptedData, keyStr string) (mNumber string, err error) {
 	var tParams struct {
 		EncryptedData string `json:"encryptedData"`
@@ -486,67 +648,67 @@ func parseJSONSource(rawData string, nodeName string, nodeIndex int) (content, c
 	return content, certSN, sign
 }
 
-func signWithPKCS1v15(param url.Values, privateKey *rsa.PrivateKey, hash crypto.Hash) (s string, err error) {
-	if param == nil {
-		param = make(url.Values, 0)
-	}
-
-	var pList = make([]string, 0, 0)
-	for key := range param {
-		var value = strings.TrimSpace(param.Get(key))
-		if len(value) > 0 {
-			pList = append(pList, key+"="+value)
-		}
-	}
-	sort.Strings(pList)
-	var src = strings.Join(pList, "&")
-	sig, err := crypto4go.RSASignWithKey([]byte(src), privateKey, hash)
+func (c *Client) sign(values url.Values) (signature string, err error) {
+	signBytes, err := c.signer.SignValues(values)
 	if err != nil {
 		return "", err
 	}
-	s = base64.StdEncoding.EncodeToString(sig)
-	return s, nil
+	signature = base64.StdEncoding.EncodeToString(signBytes)
+	return signature, nil
 }
 
-func verifySign(data url.Values, key *rsa.PublicKey) (ok bool, err error) {
-	sign := data.Get(kSignNodeName)
-
-	var keys = make([]string, 0, 0)
-	for k := range data {
-		if k == kSignNodeName || k == kSignTypeNodeName || k == kCertSNNodeName {
-			continue
-		}
-		keys = append(keys, k)
+func (c *Client) verify(ctx context.Context, certSN string, data, signature []byte) (err error) {
+	var verifier Verifier
+	if verifier, err = c.getVerifier(ctx, certSN); err != nil {
+		return err
 	}
 
-	sort.Strings(keys)
-	var buf strings.Builder
-
-	for _, k := range keys {
-		vs := data[k]
-		for _, v := range vs {
-			if buf.Len() > 0 {
-				buf.WriteByte('&')
-			}
-			buf.WriteString(k)
-			buf.WriteByte('=')
-			buf.WriteString(v)
-		}
+	if signature, err = base64decode(signature); err != nil {
+		return err
 	}
-	s := buf.String()
-	return verifyData([]byte(s), sign, key)
+
+	if err = verifier.VerifyBytes(data, signature); err != nil {
+		return err
+	}
+	return nil
 }
 
-func verifyData(data []byte, sign string, key *rsa.PublicKey) (ok bool, err error) {
-	signBytes, err := base64.StdEncoding.DecodeString(sign)
+func (c *Client) Request(ctx context.Context, param Param, result interface{}) (err error) {
+	return c.doRequest(ctx, http.MethodPost, param, result)
+}
+
+func (c *Client) BuildURL(param Param) (*url.URL, error) {
+	value, err := c.URLValues(param)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
+	return url.Parse(c.host + "?" + value.Encode())
+}
 
-	if err = crypto4go.RSAVerifyWithKey(data, signBytes, key, crypto.SHA256); err != nil {
-		return false, err
+func (c *Client) EncodeParam(param Param) (string, error) {
+	value, err := c.URLValues(param)
+	if err != nil {
+		return "", err
 	}
-	return true, nil
+	return value.Encode(), nil
+}
+
+func (c *Client) OnReceivedData(handler ReceivedDataHandler) {
+	c.receivedDataHandler = handler
+}
+
+func (c *Client) SignValues(values url.Values, opts ...nsign.SignOption) ([]byte, error) {
+	return c.signer.SignValues(values, opts...)
+}
+
+func (c *Client) SignBytes(data []byte, opts ...nsign.SignOption) ([]byte, error) {
+	return c.signer.SignBytes(data, opts...)
+}
+
+func base64decode(data []byte) ([]byte, error) {
+	var buffer = make([]byte, base64.StdEncoding.DecodedLen(len(data)))
+	n, err := base64.StdEncoding.Decode(buffer, data)
+	return buffer[:n], err
 }
 
 func getCertSN(cert *x509.Certificate) string {

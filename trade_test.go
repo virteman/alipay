@@ -1,9 +1,10 @@
 package alipay_test
 
 import (
+	"context"
 	"testing"
 
-	alipay "github.com/smartwalle/alipay/v3"
+	"github.com/smartwalle/alipay/v3"
 )
 
 func TestClient_TradeAppPay(t *testing.T) {
@@ -17,7 +18,7 @@ func TestClient_TradeAppPay(t *testing.T) {
 	p.ProductCode = "p_1010101"
 	param, err := client.TradeAppPay(p)
 	if err != nil {
-		t.FailNow()
+		t.Fatal(err)
 	}
 	t.Log(param)
 }
@@ -53,14 +54,15 @@ func TestClient_TradePreCreate(t *testing.T) {
 	p.Subject = "测试订单"
 	p.TotalAmount = "10.10"
 
-	rsp, err := client.TradePreCreate(p)
+	rsp, err := client.TradePreCreate(context.Background(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rsp.Content.Code != alipay.CodeSuccess {
-		t.Fatal(rsp.Content.Msg, rsp.Content.SubMsg)
+
+	if rsp.IsFailure() {
+		t.Fatal(rsp.Msg, rsp.SubMsg)
 	}
-	t.Log(rsp.Content.QRCode)
+	t.Logf("%v", rsp)
 }
 
 func TestClient_TradePay(t *testing.T) {
@@ -72,30 +74,67 @@ func TestClient_TradePay(t *testing.T) {
 	p.Scene = "bar_code"
 	p.AuthCode = "扫描用户的支付码"
 
-	rsp, err := client.TradePay(p)
+	rsp, err := client.TradePay(context.Background(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rsp.Content.Code != alipay.CodeSuccess {
-		t.Fatal(rsp.Content.Code, rsp.Content.Msg, rsp.Content.SubMsg)
+
+	if rsp.IsFailure() {
+		t.Fatal(rsp.Msg, rsp.SubMsg)
 	}
-	t.Log(rsp.Content.Msg)
+	t.Logf("%v", rsp)
 }
 
 func TestClient_TradeQuery(t *testing.T) {
-	t.Log("TradeQuery")
+	t.Log("========== TradeQuery ==========")
 	var p = alipay.TradeQuery{}
 	p.OutTradeNo = "trade_no_20170623021124"
 	p.QueryOptions = []string{"TRADE_SETTLE_INFO"}
 
-	rsp, err := client.TradeQuery(p)
+	rsp, err := client.TradeQuery(context.Background(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rsp.Content.Code != alipay.CodeSuccess {
-		t.Fatal(rsp.Content.Code, rsp.Content.Msg, rsp.Content.SubMsg)
+
+	if rsp.IsFailure() {
+		t.Fatal(rsp.Code, rsp.Msg, rsp.SubMsg)
 	}
-	t.Log(rsp.Content.Msg)
+	t.Logf("%v", rsp)
+}
+
+func TestClient_TradeQuery2(t *testing.T) {
+	t.Log("========== TradeQuery ==========")
+	var p = alipay.NewPayload("alipay.trade.query")
+	p.AddBizField("out_trade_no", "trade_no_20170623021124")
+	p.AddBizField("query_options", []string{"TRADE_SETTLE_INFO"})
+
+	var rsp *alipay.TradeQueryRsp
+	var err = client.Request(context.Background(), p, &rsp)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if rsp.IsFailure() {
+		t.Fatal(rsp.Code, rsp.Msg, rsp.SubMsg)
+	}
+	t.Logf("%v", rsp)
+}
+
+func TestClient_TradeQuery3(t *testing.T) {
+	t.Log("========== TradeQuery ==========")
+	var p = alipay.NewPayload("alipay.trade.query")
+	p.AddBizField("out_trade_no", "trade_no_20170623021124")
+	p.AddBizField("query_options", []string{"TRADE_SETTLE_INFO"})
+
+	var rsp map[string]interface{}
+	var err = client.Request(context.Background(), p, &rsp)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Logf("%v", rsp)
 }
 
 func TestClient_TradeRefund(t *testing.T) {
@@ -104,11 +143,15 @@ func TestClient_TradeRefund(t *testing.T) {
 	p.RefundAmount = "100"
 	p.OutTradeNo = "trade_no_20170623021124"
 	p.OutRequestNo = "111"
-	rsp, err := client.TradeRefund(p)
+	rsp, err := client.TradeRefund(context.Background(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("%v", rsp.Content)
+
+	if rsp.IsFailure() {
+		t.Fatal(rsp.Msg, rsp.SubMsg)
+	}
+	t.Logf("%v", rsp)
 }
 
 func TestClient_TradeFastPayRefundQuery(t *testing.T) {
@@ -118,11 +161,15 @@ func TestClient_TradeFastPayRefundQuery(t *testing.T) {
 	p.OutRequestNo = "11"
 	p.QueryOptions = []string{"refund_detail_item_list"}
 
-	rsp, err := client.TradeFastPayRefundQuery(p)
+	rsp, err := client.TradeFastPayRefundQuery(context.Background(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("%v", rsp.Content)
+
+	if rsp.IsFailure() {
+		t.Fatal(rsp.Msg, rsp.SubMsg)
+	}
+	t.Logf("%v", rsp)
 }
 
 func TestClient_TradeRefundAsync(t *testing.T) {
@@ -134,9 +181,42 @@ func TestClient_TradeRefundAsync(t *testing.T) {
 	p.OutRequestNo = "20150320010101001uk"
 	p.NotifyURL = "http://127.0.0.1:9090/notify/ali-refund"
 
-	rsp, err := client.TradeRefundAsync(p)
+	rsp, err := client.TradeRefundAsync(context.Background(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("%v", rsp.Content)
+
+	if rsp.IsFailure() {
+		t.Fatal(rsp.Msg, rsp.SubMsg)
+	}
+	t.Logf("%v", rsp)
+}
+
+func TestClient_TradeMergePreCreate(t *testing.T) {
+	t.Log("========== TradeMergePreCreate ==========")
+	var p = alipay.TradeMergePreCreate{}
+
+	rsp, err := client.TradeMergePreCreate(context.Background(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if rsp.IsFailure() {
+		t.Fatal(rsp.Msg, rsp.SubMsg)
+	}
+	t.Logf("%v", rsp)
+}
+func TestClient_OpenMiniOrderCreate(t *testing.T) {
+	t.Log("========== OpenMiniOrderCreate ==========")
+	var p = alipay.OpenMiniOrderCreate{}
+
+	rsp, err := client.OpenMiniOrderCreate(context.Background(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if rsp.IsFailure() {
+		t.Fatal(rsp.Msg, rsp.SubMsg)
+	}
+	t.Logf("%v", rsp)
 }
